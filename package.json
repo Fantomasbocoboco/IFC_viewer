@@ -1,0 +1,32 @@
+{
+  "name": "ifc-viewer",
+  "version": "1.0.0",
+  "description": "Visualizzatore IFC per iPhone (PWA)",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc && vite build",
+    "preview": "vite preview --host"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fantomasbocoboco/ifc_viewer.git"
+  },
+  "license": "MPL-2.0",
+  "bugs": {
+    "url": "https://github.com/Fantomasbocoboco/ifc_viewer/issues"
+  },
+  "homepage": "https://github.com/Fantomasbocoboco/ifc_viewer#readme",
+  "dependencies": {
+    "three": "^0.187.0",
+    "three-mesh-bvh": "^0.10.0",
+    "web-ifc": "^0.0.81"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vite-plugin-pwa": "^2.0.0"
+  },
+  "private": true,
+  "type": "module"
+}

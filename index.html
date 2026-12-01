@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <title>IFC Viewer</title>
+    <meta name="description" content="Visualizzatore di modelli IFC per iPhone, funziona anche offline." />
+    <meta name="theme-color" content="#14171c" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="IFC Viewer" />
+    <link rel="icon" href="icons/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <button id="btn-tree" class="icon-btn" aria-label="Struttura del modello" disabled></button>
+        <div class="title">
+          <span id="file-name">IFC Viewer</span>
+          <small id="file-meta"></small>
+        </div>
+        <button id="btn-open" class="icon-btn" aria-label="Apri file"></button>
+      </header>
+
+      <main id="stage">
+        <div id="canvas-host"></div>
+        <div id="labels"></div>
+
+        <section id="empty">
+          <div class="empty-card">
+            <div class="logo" id="empty-logo"></div>
+            <h1>IFC Viewer</h1>
+            <p>Apri un modello IFC dal tuo iPhone. Funziona anche senza connessione e il file non lascia mai il telefono.</p>
+            <button class="primary" data-action="pick">Apri file IFC</button>
+            <div class="recent" id="recent-empty"></div>
+            <details class="howto">
+              <summary>Come aprire un IFC ricevuto su WhatsApp o Mail</summary>
+              <ol>
+                <li>Nell'allegato tocca <b>Condividi</b> → <b>Salva in File</b>.</li>
+                <li>Torna qui e tocca <b>Apri file IFC</b>, poi scegli il file.</li>
+                <li>Il file resta tra i <b>Recenti</b> per riaprirlo al volo.</li>
+              </ol>
+              <p class="muted" id="install-hint"></p>
+            </details>
+          </div>
+        </section>
+
+        <div id="measure-bar" class="floating-bar" hidden>
+          <span id="measure-text">Tocca il primo punto</span>
+          <button class="chip" id="measure-undo">Annulla</button>
+          <button class="chip" id="measure-clear">Cancella</button>
+        </div>
+      </main>
+
+      <div id="section-bar" class="tool-panel" hidden>
+        <div class="seg" id="section-axis">
+          <button data-axis="y" class="on">Pianta</button>
+          <button data-axis="x">Sez. X</button>
+          <button data-axis="z">Sez. Z</button>
+        </div>
+        <input type="range" id="section-range" min="0" max="1000" value="600" aria-label="Posizione sezione" />
+        <button class="chip" id="section-flip" aria-label="Inverti lato">⇅</button>
+      </div>
+
+      <nav id="toolbar">
+        <button data-tool="fit"></button>
+        <button data-tool="views"></button>
+        <button data-tool="showall"></button>
+        <button data-tool="xray"></button>
+        <button data-tool="section"></button>
+        <button data-tool="measure"></button>
+        <button data-tool="categories"></button>
+      </nav>
+
+      <section id="props" class="sheet" hidden>
+        <div class="sheet-handle" id="props-handle"><span></span></div>
+        <div class="props-head">
+          <div class="props-title">
+            <small id="props-type"></small>
+            <strong id="props-name"></strong>
+          </div>
+          <button class="icon-btn small" id="props-close" aria-label="Chiudi"></button>
+        </div>
+        <div class="props-actions">
+          <button class="chip" data-sel="fit">Inquadra</button>
+          <button class="chip" data-sel="isolate">Isola</button>
+          <button class="chip" data-sel="hide">Nascondi</button>
+          <button class="chip" data-sel="copy">Copia GUID</button>
+        </div>
+        <div class="sheet-body" id="props-body"></div>
+      </section>
+
+      <section id="cat-panel" class="sheet" hidden>
+        <div class="sheet-header">
+          <strong>Categorie</strong>
+          <div>
+            <button class="chip" id="cat-all">Tutte</button>
+            <button class="chip" id="cat-none">Nessuna</button>
+            <button class="icon-btn small" data-close="cat-panel" aria-label="Chiudi"></button>
+          </div>
+        </div>
+        <div class="sheet-body" id="cat-list"></div>
+      </section>
+
+      <section id="open-panel" class="sheet" hidden>
+        <div class="sheet-header">
+          <strong>Apri modello</strong>
+          <button class="icon-btn small" data-close="open-panel" aria-label="Chiudi"></button>
+        </div>
+        <div class="sheet-body">
+          <button class="primary wide" data-action="pick">Scegli file IFC…</button>
+          <div class="recent" id="recent-sheet"></div>
+        </div>
+      </section>
+
+      <div id="views-menu" class="menu" hidden>
+        <button data-view="iso">3D</button>
+        <button data-view="top">Pianta</button>
+        <button data-view="front">Fronte</button>
+        <button data-view="side">Lato</button>
+      </div>
+
+      <aside id="tree-panel" class="drawer" hidden>
+        <div class="drawer-header">
+          <div>
+            <strong>Struttura</strong>
+            <small id="model-info"></small>
+          </div>
+          <button class="icon-btn small" data-close="tree-panel" aria-label="Chiudi"></button>
+        </div>
+        <input type="search" id="tree-search" placeholder="Cerca per nome o tipo…" autocomplete="off" />
+        <div id="tree" class="tree"></div>
+      </aside>
+      <div id="scrim" hidden></div>
+
+      <div id="loading" hidden>
+        <div class="loading-card">
+          <div id="loading-stage">Caricamento…</div>
+          <div class="bar"><span id="loading-bar"></span></div>
+          <small id="loading-file"></small>
+        </div>
+      </div>
+
+      <div id="toast" role="status" aria-live="polite"></div>
+      <input type="file" id="file-input" hidden />
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
