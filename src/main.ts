@@ -1,6 +1,6 @@
 import './style.css';
 import { registerSW } from 'virtual:pwa-register';
-import { Viewer, type SectionAxis } from './viewer';
+import { Viewer, fmtM, type SectionAxis, type SnapKind, type SnapResult } from './viewer';
 import { icons, toolLabels } from './icons';
 import { deleteRecent, listRecent, loadRecent, saveRecent } from './recent';
 import type { ElementProps, LoadedModel, TreeNode, WorkerEvent, WorkerRequest } from './types';
@@ -345,26 +345,52 @@ $('section-flip').addEventListener('click', () => {
 /* ---- Misura ---- */
 
 let measuring = false;
+const SNAP_NAME: Record<SnapKind, string> = {
+  vertex: 'vertice',
+  midpoint: 'punto medio',
+  edge: 'spigolo',
+  face: 'superficie',
+};
+
+function measureText(main: string, sub = '') {
+  $('measure-text').innerHTML = `<b>${esc(main)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}`;
+}
+
+function measureIdle() {
+  measureText('Tocca il primo punto', 'Tieni premuto per mirare');
+}
 
 function setMeasure(on: boolean) {
   measuring = on;
   $('measure-bar').hidden = !on;
   setTool('measure', on);
   if (on) {
-    $('measure-text').textContent = 'Tocca il primo punto';
+    measureIdle();
     selectElement(null);
   } else {
+    exitAim(false);
     viewer.clearMeasures();
+  }
+}
+
+function commitMeasure(s: SnapResult | null) {
+  if (!s) return;
+  const info = viewer.addMeasurePoint(s.point);
+  if (!info) {
+    measureText(`Primo punto: ${SNAP_NAME[s.kind]}`, 'Ora il secondo punto');
+  } else {
+    measureText(fmtM(info.dist), `↕ ${fmtM(info.vertical)}   ⟷ ${fmtM(info.horizontal)}`);
   }
 }
 
 $('measure-undo').addEventListener('click', () => {
   viewer.undoMeasure();
-  $('measure-text').textContent = 'Tocca il primo punto';
+  if (viewer.pendingMeasurePoint) measureText('Tocca il secondo punto');
+  else measureIdle();
 });
 $('measure-clear').addEventListener('click', () => {
   viewer.clearMeasures();
-  $('measure-text').textContent = 'Tocca il primo punto';
+  measureIdle();
 });
 
 /* ------------------------------------------------------------------ */
@@ -372,14 +398,85 @@ $('measure-clear').addEventListener('click', () => {
 /* ------------------------------------------------------------------ */
 
 const canvas = viewer.renderer.domElement;
-const activePointers = new Map<number, { x: number; y: number; t: number }>();
+const activePointers = new Map<number, { x: number; y: number; t: number; x0: number; y0: number }>();
 let multiTouch = false;
 let lastTap = { t: 0, x: 0, y: 0 };
 
+/** Mira di precisione: tenendo premuto, il punto si sposta sopra il dito per non coprirlo. */
+const AIM_DELAY = 220;
+const AIM_OFFSET = 72;
+let aim: { pointerId: number; timer: number; active: boolean; snap: SnapResult | null } | null = null;
+
+function updateAim(x: number, y: number) {
+  if (!aim?.active) return;
+  const rect = canvas.getBoundingClientRect();
+  const ty = y - AIM_OFFSET;
+  aim.snap = viewer.snap(x, ty);
+  viewer.setMeasurePreview(aim.snap, { x: x - rect.left, y: ty - rect.top });
+  if (aim.snap) measureText(`Aggancio: ${SNAP_NAME[aim.snap.kind]}`, 'Solleva per fissare');
+  else measureText('Nessuna superficie', 'Sposta il mirino sul modello');
+}
+
+function exitAim(commit: boolean) {
+  if (!aim) return;
+  clearTimeout(aim.timer);
+  const s = aim.snap;
+  const wasActive = aim.active;
+  aim = null;
+  viewer.controls.enabled = true;
+  viewer.setMeasurePreview(null);
+  if (!wasActive) return;
+  if (commit && s) commitMeasure(s);
+  else if (viewer.pendingMeasurePoint) measureText('Tocca il secondo punto');
+  else measureIdle();
+}
+
+let hoverFrame = 0;
+function hoverPreview(x: number, y: number) {
+  cancelAnimationFrame(hoverFrame);
+  hoverFrame = requestAnimationFrame(() => viewer.setMeasurePreview(viewer.snap(x, y)));
+}
+
 canvas.addEventListener('pointerdown', (e) => {
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() });
-  if (activePointers.size > 1) multiTouch = true;
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: performance.now() });
+  if (activePointers.size > 1) {
+    multiTouch = true;
+    exitAim(false);
+  }
   closePanels();
+  if (measuring && e.pointerType !== 'mouse' && activePointers.size === 1 && viewer.hasModel) {
+    const id = e.pointerId;
+    aim = {
+      pointerId: id,
+      active: false,
+      snap: null,
+      timer: window.setTimeout(() => {
+        if (!aim || aim.pointerId !== id) return;
+        aim.active = true;
+        viewer.controls.enabled = false;
+        const p = activePointers.get(id);
+        if (p) updateAim(p.x, p.y);
+      }, AIM_DELAY),
+    };
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const p = activePointers.get(e.pointerId);
+  if (p) {
+    p.x = e.clientX;
+    p.y = e.clientY;
+  }
+  if (aim && aim.pointerId === e.pointerId) {
+    if (aim.active) updateAim(e.clientX, e.clientY);
+    else if (p && Math.hypot(p.x - p.x0, p.y - p.y0) > 8) exitAim(false); // è una rotazione
+    return;
+  }
+  if (measuring && e.pointerType === 'mouse' && e.buttons === 0) hoverPreview(e.clientX, e.clientY);
+});
+
+canvas.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse') viewer.setMeasurePreview(null);
 });
 
 canvas.addEventListener('pointerup', (e) => {
@@ -387,8 +484,15 @@ canvas.addEventListener('pointerup', (e) => {
   activePointers.delete(e.pointerId);
   const wasMulti = multiTouch;
   if (activePointers.size === 0) multiTouch = false;
+  if (aim && aim.pointerId === e.pointerId) {
+    if (aim.active) {
+      exitAim(true);
+      return;
+    }
+    exitAim(false);
+  }
   if (!start || wasMulti) return;
-  const moved = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+  const moved = Math.hypot(e.clientX - start.x0, e.clientY - start.y0);
   if (moved > 8 || performance.now() - start.t > 450) return;
   onTap(e.clientX, e.clientY);
 });
@@ -396,25 +500,21 @@ canvas.addEventListener('pointerup', (e) => {
 canvas.addEventListener('pointercancel', (e) => {
   activePointers.delete(e.pointerId);
   if (activePointers.size === 0) multiTouch = false;
+  if (aim && aim.pointerId === e.pointerId) exitAim(false);
 });
 
 function onTap(x: number, y: number) {
   if (!viewer.hasModel) return;
+
+  if (measuring) {
+    commitMeasure(viewer.snap(x, y));
+    return;
+  }
+
   const now = performance.now();
   const isDouble = now - lastTap.t < 320 && Math.hypot(x - lastTap.x, y - lastTap.y) < 30;
   lastTap = { t: isDouble ? 0 : now, x, y };
   const hit = viewer.pick(x, y);
-
-  if (measuring) {
-    if (!hit) return;
-    const d = viewer.addMeasurePoint(hit.point);
-    $('measure-text').textContent =
-      d == null
-        ? 'Tocca il secondo punto'
-        : `${d.toLocaleString('it-IT', { minimumFractionDigits: 3, maximumFractionDigits: 3 })} m · tocca per una nuova misura`;
-    return;
-  }
-
   if (isDouble && hit) {
     viewer.fitElement(hit.id);
     return;

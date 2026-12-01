@@ -17,6 +17,20 @@ interface Range {
 
 export type SectionAxis = 'x' | 'y' | 'z';
 
+export type SnapKind = 'vertex' | 'midpoint' | 'edge' | 'face';
+
+export interface SnapResult {
+  point: THREE.Vector3;
+  kind: SnapKind;
+  id: number;
+  /** posizione sullo schermo, relativa al canvas */
+  x: number;
+  y: number;
+}
+
+/** raggio di aggancio in pixel CSS */
+const SNAP_PX = { vertex: 26, midpoint: 22, edge: 16 };
+
 export interface PickResult {
   id: number;
   point: THREE.Vector3;
@@ -30,6 +44,22 @@ interface Measure {
 }
 
 const SELECT_COLOR = 0x2f7bff;
+
+export interface MeasureInfo {
+  dist: number;
+  vertical: number;
+  horizontal: number;
+}
+
+const SNAP_LABEL: Record<SnapKind, string> = {
+  vertex: 'Vertice',
+  midpoint: 'Punto medio',
+  edge: 'Spigolo',
+  face: 'Superficie',
+};
+
+export const fmtM = (v: number) =>
+  `${v.toLocaleString('it-IT', { minimumFractionDigits: 3, maximumFractionDigits: 3 })} m`;
 
 /** Patch dei materiali: un attributo per vertice "aVis" (0/1) nasconde gli elementi. */
 function withVisibility<T extends THREE.Material>(mat: T): T {
@@ -54,6 +84,7 @@ export class Viewer {
   private meshes: THREE.Mesh[] = [];
   private materials: THREE.Material[] = [];
   private ranges = new Map<number, Range[]>();
+  private edgeCache = new Map<number, Float32Array>();
   private hidden = new Set<number>();
   private selected: number | null = null;
   private highlight: THREE.Mesh | null = null;
@@ -77,6 +108,10 @@ export class Viewer {
   private lineMat: THREE.LineBasicMaterial;
   private labelLayer: HTMLElement;
   private markers: THREE.Points;
+  private previewLine: THREE.Line;
+  private previewLabel: HTMLDivElement;
+  private snapMarker: HTMLDivElement;
+  private aimCross: HTMLDivElement;
 
   constructor(private container: HTMLElement, labelLayer: HTMLElement) {
     this.labelLayer = labelLayer;
@@ -128,6 +163,27 @@ export class Viewer {
     this.markers.renderOrder = 10;
     this.measureGroup.add(this.markers);
 
+    const pg = new THREE.BufferGeometry();
+    pg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+    this.previewLine = new THREE.Line(
+      pg,
+      new THREE.LineDashedMaterial({ color: 0xff3b30, dashSize: 0.08, gapSize: 0.06, depthTest: false }),
+    );
+    this.previewLine.renderOrder = 10;
+    this.previewLine.visible = false;
+    this.previewLine.frustumCulled = false;
+    this.measureGroup.add(this.previewLine);
+    const mk = (cls: string) => {
+      const d = document.createElement('div');
+      d.className = cls;
+      d.hidden = true;
+      labelLayer.appendChild(d);
+      return d;
+    };
+    this.previewLabel = mk('measure-label preview');
+    this.snapMarker = mk('snap-marker');
+    this.aimCross = mk('aim-cross');
+
     this.raycaster.firstHitOnly = false;
 
     const ro = new ResizeObserver(() => this.resize());
@@ -173,6 +229,7 @@ export class Viewer {
     this.meshes = [];
     this.materials = [];
     this.ranges.clear();
+    this.edgeCache.clear();
     this.hidden.clear();
     this.clearHighlight();
     this.selected = null;
@@ -224,6 +281,9 @@ export class Viewer {
     const size = this.modelBox.getSize(new THREE.Vector3()).length() || 10;
     this.camera.near = Math.max(size / 5000, 0.01);
     this.camera.far = size * 20;
+    const dm = this.previewLine.material as THREE.LineDashedMaterial;
+    dm.dashSize = size * 0.006;
+    dm.gapSize = size * 0.004;
     this.camera.updateProjectionMatrix();
 
     this.applyXray();
@@ -330,14 +390,16 @@ export class Viewer {
   /* Selezione                                                    */
   /* ------------------------------------------------------------ */
 
-  pick(clientX: number, clientY: number): PickResult | null {
-    if (!this.meshes.length) return null;
+  private ndc(clientX: number, clientY: number) {
     const rect = this.renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(
+    return new THREE.Vector2(
       ((clientX - rect.left) / rect.width) * 2 - 1,
       -((clientY - rect.top) / rect.height) * 2 + 1,
     );
-    this.raycaster.setFromCamera(ndc, this.camera);
+  }
+
+  /** Primo elemento visibile (non nascosto né tagliato dalla sezione) lungo il raggio corrente. */
+  private firstVisibleHit(): { id: number; point: THREE.Vector3; distance: number } | null {
     const hits = this.raycaster.intersectObjects(this.meshes, false);
     for (const h of hits) {
       if (this.sectionOn && this.sectionPlane.distanceToPoint(h.point) < 0) continue;
@@ -345,30 +407,145 @@ export class Viewer {
       const ids = mesh.geometry.getAttribute('expressID') as THREE.BufferAttribute;
       const id = ids.getX(h.face!.a);
       if (this.hidden.has(id)) continue;
-      // in modalità raggi-x preferisci comunque il primo elemento visibile
-      const point = this.snap(h, mesh, clientX, clientY, rect);
-      return { id, point };
+      return { id, point: h.point.clone(), distance: h.distance };
     }
     return null;
   }
 
-  /** Aggancio al vertice più vicino del triangolo colpito, se entro 18px. */
-  private snap(h: THREE.Intersection, mesh: THREE.Mesh, cx: number, cy: number, rect: DOMRect) {
-    const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
-    let best = h.point.clone();
-    let bestD = 18;
-    for (const k of [h.face!.a, h.face!.b, h.face!.c]) {
-      const v = new THREE.Vector3().fromBufferAttribute(pos, k);
-      const s = v.clone().project(this.camera);
-      const sx = rect.left + ((s.x + 1) / 2) * rect.width;
-      const sy = rect.top + ((1 - s.y) / 2) * rect.height;
-      const d = Math.hypot(sx - cx, sy - cy);
-      if (d < bestD) {
-        bestD = d;
-        best = v;
+  pick(clientX: number, clientY: number): PickResult | null {
+    if (!this.meshes.length) return null;
+    this.raycaster.setFromCamera(this.ndc(clientX, clientY), this.camera);
+    const h = this.firstVisibleHit();
+    return h ? { id: h.id, point: h.point } : null;
+  }
+
+  /* ------------------------------------------------------------ */
+  /* Aggancio (snap)                                              */
+  /* ------------------------------------------------------------ */
+
+  /** Spigoli "veri" di un elemento (esclude le diagonali della triangolazione), in coppie di punti. */
+  private elementEdges(id: number): Float32Array {
+    const cached = this.edgeCache.get(id);
+    if (cached) {
+      // LRU: rimetti in fondo
+      this.edgeCache.delete(id);
+      this.edgeCache.set(id, cached);
+      return cached;
+    }
+    const parts = this.ranges.get(id) ?? [];
+    let nv = 0, ni = 0;
+    for (const r of parts) {
+      nv += r.vn;
+      ni += r.in;
+    }
+    const pos = new Float32Array(nv * 3);
+    const idx = new Uint32Array(ni);
+    let vo = 0, io = 0;
+    for (const r of parts) {
+      const g = this.meshes[r.b].geometry;
+      const P = (g.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+      const I = g.getIndex()!.array as Uint32Array;
+      pos.set(P.subarray(r.v0 * 3, (r.v0 + r.vn) * 3), vo * 3);
+      for (let k = 0; k < r.in; k++) idx[io + k] = I[r.i0 + k] - r.v0 + vo;
+      vo += r.vn;
+      io += r.in;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    const edges = new THREE.EdgesGeometry(g, 20);
+    const out = (edges.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+    g.dispose();
+    edges.dispose();
+    this.edgeCache.set(id, out);
+    if (this.edgeCache.size > 300) this.edgeCache.delete(this.edgeCache.keys().next().value!);
+    return out;
+  }
+
+  private toScreen(v: THREE.Vector3, rect: DOMRect) {
+    const s = v.clone().project(this.camera);
+    return {
+      x: rect.left + ((s.x + 1) / 2) * rect.width,
+      y: rect.top + ((1 - s.y) / 2) * rect.height,
+      behind: s.z > 1 || s.z < -1,
+    };
+  }
+
+  /** True se il punto è nascosto da altra geometria visibile (rispetto alla camera). */
+  private occluded(p: THREE.Vector3) {
+    if (this.xray) return false;
+    const origin = this.camera.position;
+    const dir = p.clone().sub(origin);
+    const dist = dir.length();
+    this.raycaster.set(origin, dir.normalize());
+    const h = this.firstVisibleHit();
+    const tol = Math.max(dist * 0.003, 0.004);
+    return !!h && h.distance < dist - tol;
+  }
+
+  /**
+   * Trova il punto di misura sotto il dito con aggancio a:
+   * vertici > punti medi degli spigoli > spigoli > superficie.
+   */
+  snap(clientX: number, clientY: number): SnapResult | null {
+    if (!this.meshes.length) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.raycaster.setFromCamera(this.ndc(clientX, clientY), this.camera);
+    const ray = this.raycaster.ray.clone();
+    const main = this.firstVisibleHit();
+
+    // elementi vicini al dito: raggi aggiuntivi su una piccola corona
+    const ids = new Set<number>();
+    if (main) ids.add(main.id);
+    for (let k = 0; k < 8 && ids.size < 5; k++) {
+      const a = (k / 8) * Math.PI * 2;
+      this.raycaster.setFromCamera(this.ndc(clientX + Math.cos(a) * SNAP_PX.vertex, clientY + Math.sin(a) * SNAP_PX.vertex), this.camera);
+      const h = this.firstVisibleHit();
+      if (h) ids.add(h.id);
+    }
+    if (!ids.size) return null;
+
+    type Cand = { p: THREE.Vector3; kind: SnapKind; d: number; id: number };
+    const cands: Cand[] = [];
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), m = new THREE.Vector3();
+    const onRay = new THREE.Vector3(), onSeg = new THREE.Vector3();
+    const clipped = (p: THREE.Vector3) => this.sectionOn && this.sectionPlane.distanceToPoint(p) < -1e-4;
+    const consider = (p: THREE.Vector3, kind: SnapKind, id: number) => {
+      if (clipped(p)) return;
+      const s = this.toScreen(p, rect);
+      if (s.behind) return;
+      const d = Math.hypot(s.x - clientX, s.y - clientY);
+      if (d <= SNAP_PX[kind as 'vertex' | 'midpoint' | 'edge']) cands.push({ p: p.clone(), kind, d, id });
+    };
+    for (const id of ids) {
+      const e = this.elementEdges(id);
+      for (let i = 0; i < e.length; i += 6) {
+        a.set(e[i], e[i + 1], e[i + 2]);
+        b.set(e[i + 3], e[i + 4], e[i + 5]);
+        consider(a, 'vertex', id);
+        consider(b, 'vertex', id);
+        consider(m.addVectors(a, b).multiplyScalar(0.5), 'midpoint', id);
+        ray.distanceSqToSegment(a, b, onRay, onSeg);
+        consider(onSeg, 'edge', id);
       }
     }
-    return best;
+    const rank: Record<SnapKind, number> = { vertex: 0, midpoint: 1, edge: 2, face: 3 };
+    cands.sort((x, y) => rank[x.kind] - rank[y.kind] || x.d - y.d);
+    // elimina doppioni (stesso vertice condiviso da più spigoli)
+    const tested: THREE.Vector3[] = [];
+    let checks = 0;
+    for (const c of cands) {
+      if (tested.some((t) => t.distanceToSquared(c.p) < 1e-8)) continue;
+      tested.push(c.p);
+      if (++checks > 12) break;
+      if (!this.occluded(c.p)) {
+        const s = this.toScreen(c.p, rect);
+        return { point: c.p, kind: c.kind, id: c.id, x: s.x - rect.left, y: s.y - rect.top };
+      }
+    }
+    if (!main) return null;
+    const s = this.toScreen(main.point, rect);
+    return { point: main.point, kind: 'face', id: main.id, x: s.x - rect.left, y: s.y - rect.top };
   }
 
   select(id: number | null) {
@@ -536,17 +713,24 @@ export class Viewer {
   /* Misure                                                       */
   /* ------------------------------------------------------------ */
 
-  addMeasurePoint(p: THREE.Vector3): number | null {
+  /** Risultato di una misura: distanza totale e componenti (asse verticale = Y). */
+  static measureInfo(a: THREE.Vector3, b: THREE.Vector3): MeasureInfo {
+    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    return { dist: Math.hypot(dx, dy, dz), vertical: Math.abs(dy), horizontal: Math.hypot(dx, dz) };
+  }
+
+  addMeasurePoint(p: THREE.Vector3): MeasureInfo | null {
+    this.setMeasurePreview(null);
     const last = this.measures[this.measures.length - 1];
-    let dist: number | null = null;
+    let info: MeasureInfo | null = null;
     if (last && !last.b) {
       last.b = p.clone();
       const g = new THREE.BufferGeometry().setFromPoints([last.a, last.b]);
       last.line = new THREE.Line(g, this.lineMat);
       last.line.renderOrder = 10;
       this.measureGroup.add(last.line);
-      dist = last.a.distanceTo(last.b);
-      last.label.textContent = `${dist.toLocaleString('it-IT', { minimumFractionDigits: 3, maximumFractionDigits: 3 })} m`;
+      info = Viewer.measureInfo(last.a, last.b);
+      last.label.textContent = fmtM(info.dist);
       last.label.hidden = false;
     } else {
       const label = document.createElement('div');
@@ -557,10 +741,61 @@ export class Viewer {
     }
     this.updateMarkers();
     this.requestRender();
-    return dist;
+    return info;
+  }
+
+  /** Primo punto della misura in corso, se c'è. */
+  get pendingMeasurePoint(): THREE.Vector3 | null {
+    const last = this.measures[this.measures.length - 1];
+    return last && !last.b ? last.a : null;
+  }
+
+  /**
+   * Anteprima durante la mira: indicatore di aggancio, elastico dal primo punto
+   * e distanza provvisoria. null la rimuove.
+   */
+  setMeasurePreview(snap: SnapResult | null, aim?: { x: number; y: number }) {
+    const marker = this.snapMarker;
+    if (!snap) {
+      marker.hidden = true;
+      this.previewLabel.hidden = true;
+      this.aimCross.hidden = true;
+      this.previewLine.visible = false;
+      this.requestRender();
+      return;
+    }
+    marker.hidden = false;
+    marker.className = `snap-marker ${snap.kind}`;
+    marker.style.transform = `translate(${snap.x}px, ${snap.y}px)`;
+    marker.dataset.label = SNAP_LABEL[snap.kind];
+    if (aim) {
+      this.aimCross.hidden = false;
+      this.aimCross.style.transform = `translate(${aim.x}px, ${aim.y}px)`;
+    } else this.aimCross.hidden = true;
+    const start = this.pendingMeasurePoint;
+    if (start) {
+      const pos = this.previewLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+      pos.setXYZ(0, start.x, start.y, start.z);
+      pos.setXYZ(1, snap.point.x, snap.point.y, snap.point.z);
+      pos.needsUpdate = true;
+      this.previewLine.geometry.computeBoundingSphere();
+      this.previewLine.computeLineDistances();
+      this.previewLine.visible = true;
+      const info = Viewer.measureInfo(start, snap.point);
+      this.previewLabel.hidden = false;
+      this.previewLabel.textContent = fmtM(info.dist);
+      const mid = start.clone().add(snap.point).multiplyScalar(0.5).project(this.camera);
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.previewLabel.style.transform = `translate(${((mid.x + 1) / 2) * rect.width}px, ${((1 - mid.y) / 2) * rect.height}px) translate(-50%, -50%)`;
+    } else {
+      this.previewLine.visible = false;
+      this.previewLabel.hidden = true;
+    }
+    this.requestRender();
   }
 
   clearMeasures() {
+    this.setMeasurePreview(null);
     for (const m of this.measures) {
       m.label.remove();
       if (m.line) {
@@ -575,6 +810,7 @@ export class Viewer {
 
   /** Annulla l'ultimo punto o l'ultima misura. */
   undoMeasure() {
+    this.setMeasurePreview(null);
     const last = this.measures[this.measures.length - 1];
     if (!last) return;
     if (last.b) {
